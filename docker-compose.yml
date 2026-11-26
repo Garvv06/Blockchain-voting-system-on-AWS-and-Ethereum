@@ -1,0 +1,9 @@
+services:
+  blockchain-voting:
+    build: .
+    image: blockchain-voting:1.0
+    ports:
+      - "8080:8080"   # mobile web app + API
+      - "8545:8545"   # local Ethereum JSON-RPC (optional, for MetaMask / inspection)
+    environment:
+      STEP_UP_MODE: optional   # required | optional | off

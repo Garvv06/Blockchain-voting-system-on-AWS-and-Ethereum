@@ -1,0 +1,11 @@
+**/node_modules
+**/dist
+**/data
+contracts/artifacts
+contracts/cache
+contracts/typechain-types
+.aws-sam
+frontend-dist.zip
+*.tar
+*.tar.gz
+.git

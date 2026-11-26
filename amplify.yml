@@ -1,0 +1,28 @@
+# AWS Amplify Hosting build (Git-connected option).
+# In the Amplify console set the app root to "frontend" (monorepo) and add these environment
+# variables from the CloudFormation stack outputs:
+#   API_URL, USER_POOL_ID, USER_POOL_CLIENT_ID, COGNITO_REGION, (optional) EXPLORER_TX_URL, NETWORK_NAME
+version: 1
+applications:
+  - appRoot: frontend
+    frontend:
+      phases:
+        preBuild:
+          commands:
+            - npm ci
+        build:
+          commands:
+            - node scripts/write-config.mjs
+            - npm run build
+      artifacts:
+        baseDirectory: dist
+        files:
+          - "**/*"
+      cache:
+        paths:
+          - node_modules/**/*
+      customHeaders:
+        - pattern: "/config.js"
+          headers:
+            - key: Cache-Control
+              value: no-cache

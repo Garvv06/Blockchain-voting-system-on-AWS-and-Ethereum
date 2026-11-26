@@ -1,0 +1,26 @@
+{
+  "name": "blockchain-voting-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AWS Lambda API for the blockchain voting system (also runs locally via an Express adapter)",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "e2e": "node test/e2e.mjs",
+    "local": "node src/local/server.js",
+    "start:all": "node src/local/start.js",
+    "relayer-address": "node scripts/relayer-address.js",
+    "deploy-contract": "node scripts/deploy-contract.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.700.0",
+    "@aws-sdk/client-kms": "^3.700.0",
+    "@aws-sdk/lib-dynamodb": "^3.700.0",
+    "@simplewebauthn/server": "^13.1.1",
+    "ethers": "^6.13.4"
+  },
+  "optionalDependencies": {
+    "express": "^4.21.2",
+    "jose": "^5.9.6"
+  }
+}

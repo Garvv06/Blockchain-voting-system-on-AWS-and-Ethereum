@@ -1,0 +1,255 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Blockchain Voting - serverless backend. Cognito (identity) + API Gateway HTTP API (JWT auth) +
+  Lambda (business logic, ballot signing, relaying) + DynamoDB (off-chain data) + KMS (Ethereum keys).
+  The Lambda talks to Ethereum through RPC_URL (Amazon Managed Blockchain node or any JSON-RPC provider).
+
+Parameters:
+  RpcUrl:
+    Type: String
+    NoEcho: true
+    Description: >
+      Ethereum JSON-RPC URL. AMB Access token-based URL
+      (https://<node>.t.ethereum.managedblockchain.<region>.amazonaws.com?billingtoken=<token>)
+      or a Sepolia provider URL (Alchemy / Infura / etc.).
+  ChainId:
+    Type: Number
+    Default: 11155111
+    Description: 11155111 = Sepolia, 1 = Ethereum Mainnet
+  ContractAddress:
+    Type: String
+    Default: ""
+    Description: BlockchainVoting contract address (leave empty on the first deploy)
+  FrontendOrigin:
+    Type: String
+    Default: "*"
+    Description: Amplify app URL, e.g. https://main.d1abc2def3.amplifyapp.com ("*" until you know it)
+  StepUpMode:
+    Type: String
+    Default: optional
+    AllowedValues: [required, optional, "off"]
+    Description: Biometric (WebAuthn) verification before voting
+  VoterKeyMode:
+    Type: String
+    Default: kms
+    AllowedValues: [kms, envelope]
+    Description: kms = one KMS key per voter (keys never leave KMS); envelope = cheaper, KMS-encrypted keys
+  ExplorerTxUrl:
+    Type: String
+    Default: https://sepolia.etherscan.io/tx/
+
+Conditions:
+  UseEnvelope: !Equals [!Ref VoterKeyMode, envelope]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 29
+
+Resources:
+  # ------------------------------------------------------------ data (off-chain)
+  VotingTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+
+  # ------------------------------------------------------------ identity
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      Schema:
+        - { Name: email, AttributeDataType: String, Required: true, Mutable: true }
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub "${AWS::StackName}-web"
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits: { IdToken: minutes, AccessToken: minutes, RefreshToken: days }
+
+  AdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admins
+      Description: Election administrators
+      UserPoolId: !Ref UserPool
+
+  # ------------------------------------------------------------ keys (KMS)
+  # Contract admin + relayer key (secp256k1). Retained on stack deletion so the contract admin
+  # is never lost by accident; schedule its deletion manually when you are done.
+  RelayerKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Blockchain voting - contract admin / relayer key
+      KeySpec: ECC_SECG_P256K1
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+      Tags: [{ Key: app, Value: blockchain-voting }]
+
+  RelayerKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${AWS::StackName}-relayer"
+      TargetKeyId: !Ref RelayerKey
+
+  MasterKey:
+    Type: AWS::KMS::Key
+    Condition: UseEnvelope
+    Properties:
+      Description: Blockchain voting - envelope encryption of voter keys
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+
+  # ------------------------------------------------------------ API
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref FrontendOrigin]
+        AllowHeaders: [authorization, content-type]
+        AllowMethods: [GET, POST, OPTIONS]
+        MaxAge: 600
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience: [!Ref UserPoolClient]
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Blockchain voting API
+      CodeUri: ../backend
+      Handler: src/handler.handler
+      Environment:
+        Variables:
+          APP_MODE: aws
+          NODE_OPTIONS: --enable-source-maps
+          TABLE_NAME: !Ref VotingTable
+          RPC_URL: !Ref RpcUrl
+          CHAIN_ID: !Ref ChainId
+          CONTRACT_ADDRESS: !Ref ContractAddress
+          RELAYER_KMS_KEY_ID: !Ref RelayerKey
+          VOTER_KEY_MODE: !Ref VoterKeyMode
+          MASTER_KMS_KEY_ID: !If [UseEnvelope, !Ref MasterKey, ""]
+          STEP_UP_MODE: !Ref StepUpMode
+          FRONTEND_ORIGIN: !Ref FrontendOrigin
+          EXPLORER_TX_URL: !Ref ExplorerTxUrl
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref VotingTable
+        - Statement:
+            - Sid: RelayerSigning
+              Effect: Allow
+              Action: [kms:Sign, kms:GetPublicKey]
+              Resource: !GetAtt RelayerKey.Arn
+            - Sid: CreateVoterKeys
+              Effect: Allow
+              Action: [kms:CreateKey, kms:TagResource]
+              Resource: "*"
+              Condition:
+                StringEquals: { "aws:RequestTag/app": blockchain-voting }
+            - Sid: VoterSigning
+              Effect: Allow
+              Action: [kms:Sign, kms:GetPublicKey]
+              Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+              Condition:
+                StringEquals: { "aws:ResourceTag/app": blockchain-voting }
+            - !If
+              - UseEnvelope
+              - Sid: EnvelopeKeys
+                Effect: Allow
+                Action: [kms:Encrypt, kms:Decrypt]
+                Resource: !GetAtt MasterKey.Arn
+              - !Ref AWS::NoValue
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /health
+            Method: GET
+            Auth: { Authorizer: NONE }
+        ApiGet:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: "/{proxy+}", Method: GET }
+        ApiPost:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: "/{proxy+}", Method: POST }
+
+  ApiFunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ApiFunction}"
+      RetentionInDays: 14
+
+Outputs:
+  ApiUrl:
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  RelayerKmsKeyId:
+    Value: !Ref RelayerKey
+  TableName:
+    Value: !Ref VotingTable
+  Region:
+    Value: !Ref AWS::Region

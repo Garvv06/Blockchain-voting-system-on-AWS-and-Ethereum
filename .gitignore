@@ -1,0 +1,12 @@
+node_modules/
+dist/
+data/
+.aws-sam/
+contracts/artifacts/
+contracts/cache/
+contracts/typechain-types/
+frontend-dist.zip
+*.tar
+*.tar.gz
+.env
+samconfig.toml
